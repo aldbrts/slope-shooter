@@ -5,6 +5,8 @@
 *.o
 *.exe
 *.zip
+dist/
+*.pkg.tar.zst
 *.zip.new
 *.tar.gz
 *.tgz
@@ -30,10 +32,25 @@ credentials*
 *.password
 password*.txt
 
+# --- music: copyrighted tracks are never published. Players drop their own .flac files next to the game.
+*.flac
+*.mp3
+*.ogg
+*.wav
+!third_party/**
+
+# --- in-game updater scratch folder
+update-tmp/
+*.old
+
+# --- downloaded server music (kept locally so it is never downloaded twice)
+music-cache/
+
 # --- logs, screenshots and scratch output from test runs
 *.log
 *.png
 !docs/*.png
+!packaging/icons/*.png
 core
 core.*
 vgcore.*

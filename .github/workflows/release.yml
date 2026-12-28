@@ -43,11 +43,22 @@ jobs:
           ./slope-shooter --test-loop | grep -q PASSED
           ./slope-shooter --test-settings | grep -q PASSED
 
+      # The release tag becomes the game's version: it is what the in-game updater compares against. (Dry runs build version "dev", which never self-updates.)
       - name: Package for Linux
+        env:
+          GAME_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
         run: SLOPE_PUBLIC=1 ./linux/package.sh
 
       - name: Package for Windows (cross-compiled with Zig)
+        env:
+          GAME_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
         run: SLOPE_PUBLIC=1 ./windows/build.sh
+
+      - name: Write VERSION and SHA256SUMS (the in-game updater downloads and checks these)
+        run: |
+          if [ "${GITHUB_REF#refs/tags/v}" != "$GITHUB_REF" ]; then echo "$GITHUB_REF_NAME" > VERSION; else echo dev > VERSION; fi
+          sha256sum slope-shooter-win64.zip slope-shooter-linux-x64.tar.gz > SHA256SUMS
+          cat VERSION SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
@@ -55,11 +66,13 @@ jobs:
           path: |
             slope-shooter-win64.zip
             slope-shooter-linux-x64.tar.gz
+            VERSION
+            SHA256SUMS
 
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" slope-shooter-win64.zip slope-shooter-linux-x64.tar.gz \
+          gh release create "$GITHUB_REF_NAME" slope-shooter-win64.zip slope-shooter-linux-x64.tar.gz VERSION SHA256SUMS \
             --title "Slope Shooter $GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"

@@ -1,0 +1,2 @@
+// Windows resources: the program icon (shown by Explorer, the taskbar, shortcuts and the Start menu).
+1 ICON "../packaging/icons/slope-shooter.ico"

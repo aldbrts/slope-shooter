@@ -5,7 +5,7 @@
 # Optional: make it run before every commit:  ln -s ../../scripts/check-secrets.sh .git/hooks/pre-commit
 cd "$(git rev-parse --show-toplevel)" || exit 2
 bad=0
-files=$( { git ls-files; git ls-files --others --exclude-standard; } | sort -u )
+files=$( { git ls-files; git ls-files --others --exclude-standard; } | grep -v '^third_party/' | sort -u )   # (third_party/ is vendored, public-domain code)
 PAT='(BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{20,}|api[_-]?key *[=:]|passw(or)?d *[=:] *[^ $"]|SLOPE_PASSWORD=[^$"])'
 echo "== secret-looking text in files"
 for f in $files; do [ -f "$f" ] || continue

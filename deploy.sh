@@ -8,13 +8,13 @@ PORT=${SLOPE_PORT:-27960}
 cd "$(dirname "$0")"
 
 echo "== sync source to $HOST"
-rsync -a --exclude '*.png' --exclude '/slope-shooter' --exclude '*.cfg' --exclude '.git' --exclude '*.o' ./ "$HOST:~/slope-shooter/"
+rsync -a --exclude '*.png' --exclude '*.flac' --exclude '/slope-shooter' --exclude '*.cfg' --exclude '.git' --exclude '*.o' ./ "$HOST:~/slope-shooter/"
 
 RESTART='&& doas rc-service slope-server restart'
 [ "$1" = "--no-restart" ] && RESTART=''
 echo "== build and install on the server"
 # install under a temporary name, then rename: replacing a running binary in place fails with "Text file busy"
-ssh "$HOST" "cd ~/slope-shooter && make 2>&1 | tail -3 \
+ssh "$HOST" "cd ~/slope-shooter && (make > build.log 2>&1 || { tail -15 build.log; echo 'BUILD FAILED on the server: nothing installed'; exit 1; }) \
   && install -m 755 slope-shooter /opt/slope-server/slope-server.new \
   && mv /opt/slope-server/slope-server.new /opt/slope-server/slope-server $RESTART"
 

@@ -42,15 +42,16 @@ for f in callbacks compress host list packet peer protocol win32; do
 done
 echo "== game"
 EXE=slope-shooter; DIR=SlopeShooter; ZIPN=slope-shooter-win64.zip
-"$ZIG" cc $TARGET -O2 -w -DPLATFORM_DESKTOP_GLFW -I "$T/raylib/src" -I "$T/enet/include" -c "$ROOT/main.c" -o "$T/obj/game.o"
-"$ZIG" cc $TARGET -O2 "$T"/obj/*.o -static -Wl,--subsystem,windows -lopengl32 -lgdi32 -lwinmm -lws2_32 -lshell32 -o "$T/$EXE.exe"
+"$ZIG" cc $TARGET -O2 -w ${GAME_VERSION:+-DGAME_VERSION=\"$GAME_VERSION\"} -DPLATFORM_DESKTOP_GLFW -I "$T/raylib/src" -I "$T/enet/include" -c "$ROOT/main.c" -o "$T/obj/game.o"
+"$ZIG" rc "$ROOT/windows/slope-shooter.rc" "$T/obj/slope-shooter.res"                     # the program icon (windows/slope-shooter.rc)
+"$ZIG" cc $TARGET -O2 "$T"/obj/*.o "$T/obj/slope-shooter.res" -static -Wl,--subsystem,windows -lopengl32 -lgdi32 -lwinmm -lws2_32 -lshell32 -o "$T/$EXE.exe"
 rm -f "$T/obj/game.o"
 
 echo "== package"
 # default server address for the shipped cfg: your private windows/slope-shooter.cfg (git-ignored), else the public example
 CFG="$ROOT/windows/slope-shooter.cfg"; { [ -f "$CFG" ] && [ -z "$SLOPE_PUBLIC" ]; } || CFG="$ROOT/windows/slope-shooter.cfg.example"   # SLOPE_PUBLIC=1: ship a blank server address
 PKG=$(mktemp -d); mkdir "$PKG/$DIR"
-cp "$T/$EXE.exe" "$ROOT/windows/README.txt" "$PKG/$DIR/"
+cp "$T/$EXE.exe" "$ROOT/windows/README.txt" "$ROOT/windows/Install.bat" "$ROOT/windows/install.ps1" "$ROOT/windows/uninstall.ps1" "$PKG/$DIR/"
 cp "$CFG" "$PKG/$DIR/slope-shooter.cfg"
 OUT="$ROOT/$ZIPN"; NEW="$OUT.new"; rm -f "$NEW"
 python3 -I - "$PKG" "$NEW" <<'PY'

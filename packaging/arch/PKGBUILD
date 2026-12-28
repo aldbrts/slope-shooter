@@ -1,0 +1,32 @@
+# Maintainer: Your Name <you@example.com>
+# Builds Slope Shooter from a tagged GitHub release. For the AUR: set pkgver to the tag without the "v" (tag v0.2 -> pkgver=0.2),
+# replace 'SKIP' with the real checksum (`updpkgsums`), fill in the maintainer line, then `makepkg --printsrcinfo > .SRCINFO`.
+# To try the package from your working copy instead (no release needed): ./packaging/arch/build-local.sh
+pkgname=slope-shooter
+pkgver=0.2
+pkgrel=1
+pkgdesc='3D snowboarding instagib arena shooter with online multiplayer (C, raylib)'
+arch=('x86_64')
+url='https://github.com/aldbrts/slope-shooter'
+license=('custom')           # TODO: put the project's license here (and install its file) once it has one
+depends=('raylib' 'enet' 'glibc')
+makedepends=('gcc' 'make')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname-$pkgver"
+    # a package build is a "dev" build on purpose: pacman does the updating, so the in-game self-updater stays off
+    make CFLAGS="$CFLAGS -Wall -Wextra -Wno-unused-parameter" LDLIBS="$LDFLAGS -lraylib -lenet -lm"
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm755 slope-shooter "$pkgdir/usr/bin/slope-shooter"
+    install -Dm644 packaging/arch/slope-shooter.desktop "$pkgdir/usr/share/applications/slope-shooter.desktop"
+    for s in 16 24 32 48 64 96 128 256 512; do
+        install -Dm644 "packaging/icons/slope-shooter-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/slope-shooter.png"
+    done
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

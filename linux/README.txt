@@ -3,6 +3,7 @@ SLOPE SHOOTER - multiplayer playtest (Linux x86-64: CachyOS / Arch / most distro
 
 1. Unpack:      tar xzf slope-shooter-linux-x64.tar.gz
 2. Play:        cd SlopeShooter && ./play.sh
+   Optional: ./install-desktop.sh adds Slope Shooter (with its icon) to your application menu.
 3. Title screen: choose Multiplayer. The server address is already filled in. Type the password you were
    given into the Password box (Tab jumps to it), then press Enter.
 

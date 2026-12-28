@@ -2,6 +2,8 @@ SLOPE SHOOTER - multiplayer playtest (Windows, 64-bit)
 =====================================================
 
 1. Unzip this folder anywhere (don't run it from inside the zip).
+   OPTIONAL - install it: double-click Install.bat. That puts the game in your user profile, adds a Slope Shooter icon to your Desktop and Start menu,
+   and an entry in Settings > Apps (with Uninstall). No administrator needed. Or skip this and just run slope-shooter.exe from the unzipped folder.
 2. Double-click slope-shooter.exe.
    - Windows may say "Windows protected your PC" because the program isn't code-signed.
      Click "More info", then "Run anyway". (Your antivirus might also ask; it's a small hobby game.)

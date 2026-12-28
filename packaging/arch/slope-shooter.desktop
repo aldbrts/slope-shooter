@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Slope Shooter
+GenericName=Snowboarding arena shooter
+Comment=Snowboard down an icy slope and one-shot your friends with a railgun
+Exec=slope-shooter
+Icon=slope-shooter
+Terminal=false
+Categories=Game;ActionGame;
+Keywords=snowboard;shooter;fps;arena;multiplayer;raylib;
+StartupWMClass=SLOPE SHOOTER
