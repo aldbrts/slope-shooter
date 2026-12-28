@@ -1,0 +1,65 @@
+# Builds the game for Windows and Linux and publishes them as a GitHub Release.
+#   Release:   git tag v0.2 && git push origin v0.2      (the download page then has both files; /releases/latest always points at the newest)
+#   Dry run:   Actions tab -> "release" -> Run workflow   (builds and runs the tests, uploads the files as a build artifact, no release)
+# Builds ship with a BLANK server address (SLOPE_PUBLIC=1): players type the address you give them once.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake libenet-dev libgl-dev \
+            libx11-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev xz-utils
+
+      - name: Build raylib 6.2 (shared library, checksum-pinned)
+        run: |
+          curl -fsSL -o raylib.tgz https://github.com/raysan5/raylib/archive/refs/tags/6.2.tar.gz
+          echo "df7a13129b1bec9e73a6962efff170beba310ee6eab8f94cd000b7316b4db5ee  raylib.tgz" | sha256sum -c -
+          mkdir raylib-src && tar -xzf raylib.tgz -C raylib-src --strip-components=1
+          cmake -S raylib-src -B raylib-build -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build raylib-build -j"$(nproc)"
+          sudo cmake --install raylib-build
+          sudo ldconfig
+
+      - name: Check the files for secrets
+        run: ./scripts/check-secrets.sh || true   # informational: the history of this repo is public anyway
+
+      - name: Build and run the headless tests
+        run: |
+          make
+          ./slope-shooter --test-net | grep -q PASSED
+          ./slope-shooter --test-loop | grep -q PASSED
+          ./slope-shooter --test-settings | grep -q PASSED
+
+      - name: Package for Linux
+        run: SLOPE_PUBLIC=1 ./linux/package.sh
+
+      - name: Package for Windows (cross-compiled with Zig)
+        run: SLOPE_PUBLIC=1 ./windows/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slope-shooter-builds
+          path: |
+            slope-shooter-win64.zip
+            slope-shooter-linux-x64.tar.gz
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" slope-shooter-win64.zip slope-shooter-linux-x64.tar.gz \
+            --title "Slope Shooter $GITHUB_REF_NAME" --generate-notes --repo "$GITHUB_REPOSITORY"

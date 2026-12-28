@@ -1,0 +1,49 @@
+# --- build output: binaries, packages, objects (rebuild with make / make windows / make linux)
+/slope-shooter
+/slope-shooter-xmas
+/slope-server
+*.o
+*.exe
+*.zip
+*.zip.new
+*.tar.gz
+*.tgz
+
+# --- personal / machine-specific settings (these hold your server address and player name)
+/slope-shooter.cfg
+/windows/slope-shooter.cfg
+*.local.cfg
+
+# --- secrets: never commit these (the server password is passed by the SLOPE_PASSWORD environment variable only)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.kdbx
+secrets*
+credentials*
+*.password
+password*.txt
+
+# --- logs, screenshots and scratch output from test runs
+*.log
+*.png
+!docs/*.png
+core
+core.*
+vgcore.*
+perf.data*
+nohup.out
+
+# --- editor / tool state
+.claude/settings.local.json
+.claude/.cc-writes/
+*.swp
+*~
+.DS_Store
+Thumbs.db
