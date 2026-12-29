@@ -3,6 +3,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\SlopeShooter'
 Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Slope Shooter.lnk')
 Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Programs')) 'Slope Shooter.lnk')
+Remove-Item -Force (Join-Path ([Environment]::GetFolderPath('Programs')) 'Slope Shooter - Host LAN game.lnk')
 Remove-Item -Recurse -Force 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SlopeShooter'
 Stop-Process -Name 'slope-shooter' -Force
 # this script lives inside the folder it deletes, so hand the delete to a tiny cmd that waits a moment

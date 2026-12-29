@@ -51,7 +51,7 @@ echo "== package"
 # default server address for the shipped cfg: your private windows/slope-shooter.cfg (git-ignored), else the public example
 CFG="$ROOT/windows/slope-shooter.cfg"; { [ -f "$CFG" ] && [ -z "$SLOPE_PUBLIC" ]; } || CFG="$ROOT/windows/slope-shooter.cfg.example"   # SLOPE_PUBLIC=1: ship a blank server address
 PKG=$(mktemp -d); mkdir "$PKG/$DIR"
-cp "$T/$EXE.exe" "$ROOT/windows/README.txt" "$ROOT/windows/Install.bat" "$ROOT/windows/install.ps1" "$ROOT/windows/uninstall.ps1" "$PKG/$DIR/"
+cp "$T/$EXE.exe" "$ROOT/windows/README.txt" "$ROOT/windows/Install.bat" "$ROOT/windows/LAN-Server.bat" "$ROOT/windows/LAN-Host.bat" "$ROOT/windows/install.ps1" "$ROOT/windows/uninstall.ps1" "$PKG/$DIR/"
 cp "$CFG" "$PKG/$DIR/slope-shooter.cfg"
 OUT="$ROOT/$ZIPN"; NEW="$OUT.new"; rm -f "$NEW"
 python3 -I - "$PKG" "$NEW" <<'PY'

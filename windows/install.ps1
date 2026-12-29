@@ -14,6 +14,7 @@ try {
     Copy-Item -Force (Join-Path $src 'slope-shooter.exe') $dest
     Copy-Item -Force (Join-Path $src 'README.txt') $dest -ErrorAction SilentlyContinue
     Copy-Item -Force (Join-Path $src 'uninstall.ps1') $dest
+    foreach ($f in 'LAN-Server.bat', 'LAN-Host.bat') { Copy-Item -Force (Join-Path $src $f) $dest -ErrorAction SilentlyContinue }
     # your settings are never overwritten by a reinstall
     if (-not (Test-Path (Join-Path $dest 'slope-shooter.cfg'))) { Copy-Item (Join-Path $src 'slope-shooter.cfg') $dest -ErrorAction SilentlyContinue }
 } catch {
@@ -36,6 +37,9 @@ $desktop = [Environment]::GetFolderPath('Desktop')
 $start   = [Environment]::GetFolderPath('Programs')
 New-Shortcut (Join-Path $desktop 'Slope Shooter.lnk')
 New-Shortcut (Join-Path $start 'Slope Shooter.lnk')
+# Start menu: host a LAN party game (server + you join it)
+$lan = $shell.CreateShortcut((Join-Path $start 'Slope Shooter - Host LAN game.lnk'))
+$lan.TargetPath = (Join-Path $dest 'LAN-Host.bat'); $lan.WorkingDirectory = $dest; $lan.IconLocation = "$exe,0"; $lan.Description = 'Start a LAN server and join it'; $lan.Save()
 
 # "Settings > Apps > Installed apps" entry with an Uninstall button
 $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\SlopeShooter'

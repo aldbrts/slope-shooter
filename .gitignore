@@ -64,3 +64,8 @@ nohup.out
 *~
 .DS_Store
 Thumbs.db
+
+# makepkg build folders
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.tar.gz

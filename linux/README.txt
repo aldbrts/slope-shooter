@@ -23,3 +23,7 @@ Controls
 
 If it won't start, run it from a terminal and send me what it prints. If it won't connect: check the password
 and tell me what the screen says.
+
+HOSTING A LAN PARTY
+ ./lan-server.sh --play   starts a server and joins it (without --play: server only). Ctrl+C stops it.
+ Everyone else: Multiplayer -> the game finds the server by itself -> Join. Firewall: allow UDP 27960 and 27959.

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Slope Shooter - Host LAN game
+Comment=Start a LAN server and join it
+Exec=slope-shooter-lan --play
+Icon=slope-shooter
+Terminal=true
+Categories=Game;ActionGame;

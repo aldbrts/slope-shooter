@@ -2,7 +2,7 @@ CC ?= gcc
 CFLAGS = -O2 -Wall -Wextra -Wno-unused-parameter
 LDLIBS = -lraylib -lenet -lm
 
-slope-shooter: main.c christmas.h updater.h third_party/dr_flac.h
+slope-shooter: main.c christmas.h updater.h lan.h third_party/dr_flac.h
 	$(CC) $(CFLAGS) main.c -o $@ $(LDLIBS)
 
 run: slope-shooter

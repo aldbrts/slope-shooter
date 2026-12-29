@@ -7,6 +7,9 @@
 // Build: see Makefile.   Debug: ./slope-shooter --auto <frames> [shot.png]
 
 #ifdef _WIN32
+#include <io.h>                                                // (_get_osfhandle: is the console attached?)
+__declspec(dllimport) int __stdcall AttachConsole(unsigned long);
+__declspec(dllimport) int __stdcall AllocConsole(void);
 // Windows: pull in winsock (for ENet) first, without the GDI/USER parts whose names (Rectangle, CloseWindow, ShowCursor, DrawText...) clash with raylib
 #define WIN32_LEAN_AND_MEAN
 #define NOGDI
@@ -532,6 +535,10 @@ static bool mRemote = false;                                     // the tracks c
 static void musicRemoteTick(void);                               // (network part, below) each frame: requests data, opens the decoder once enough has arrived
 static bool musicRemoteSafe(void);                               // enough of the current track is downloaded ahead of the decoder
 static bool musicRemoteNext(void);                               // switch to the prefetched next track; false = it hasn't arrived yet
+static bool syncOn = false;                                      // following the server's shared playlist clock (see "synced music" below)
+static void syncStop(void);
+static long long syncDebt = 0;                                   // sync: frames of silence still to insert (the ring is usually full, so it is paid out as space frees up)
+static long long headPos = 0;                                    // sync: decode head = frame index within the current track (the ring holds the audio between what is playing and here)
 static unsigned mNextRate = 0;                                   // set when the next track has another sample rate: the stream is rebuilt once the ring drains
 static unsigned mRand(void) { mRng ^= mRng << 13; mRng ^= mRng >> 17; mRng ^= mRng << 5; return mRng; }
 static void musicShuffle(void) {                                 // Fisher-Yates; a new round never starts with the track that just played
@@ -583,6 +590,11 @@ static bool musicFill(int maxChunks) {
         if (mRemote && !musicRemoteSafe()) break;                // (downloaded music: never decode past what has arrived)
         unsigned long long wr = atomic_load_explicit(&mWr, memory_order_relaxed), rd = atomic_load_explicit(&mRd, memory_order_acquire);
         if (MUS_RING - (size_t)(wr - rd) < MUS_CHUNK) break;      // ring full
+        if (syncDebt > 0) {                                      // we are ahead of the server's clock: wait it out with silence
+            size_t n = syncDebt < MUS_CHUNK ? (size_t)syncDebt : MUS_CHUNK;
+            for (size_t q = 0; q < n; q++) { size_t p = (size_t)((wr + q) & (MUS_RING - 1)) * 2; mRing[p] = mRing[p + 1] = 0.0f; }
+            atomic_store_explicit(&mWr, wr + n, memory_order_release); syncDebt -= (long long)n; continue;
+        }
         int ch = (int)mFlac->channels;
         int got = (int)drflac_read_pcm_frames_f32(mFlac, MUS_CHUNK, tmp);
         if (got <= 0) {                                          // end of track (or unreadable): straight on to the next, no gap
@@ -594,7 +606,7 @@ static bool musicFill(int maxChunks) {
             size_t p = (size_t)((wr + (unsigned)i) & (MUS_RING - 1)) * 2;
             mRing[p] = tmp[i * ch]; mRing[p + 1] = ch >= 2 ? tmp[i * ch + 1] : tmp[i * ch];
         }
-        atomic_store_explicit(&mWr, wr + (unsigned)got, memory_order_release);
+        atomic_store_explicit(&mWr, wr + (unsigned)got, memory_order_release); headPos += got;
     }
     return true;
 }
@@ -631,10 +643,15 @@ static void musicUpdate(bool inGame) {
     if (!musicOn) return;
     float dt = GetFrameTime(); if (dt > 0.1f) dt = 0.1f;
     mGain = Clamp(mGain + (inGame ? dt / 1.2f : -dt / 0.4f), 0.0f, 1.0f);        // slow fade in, quicker fade out
+    if (syncOn) {                                                // synced: no stream while out of the game; entering it starts at the server's position
+        if (inGame && mPaused) { mPaused = false; TraceLog(LOG_INFO, "MUSIC: game started, joining the server's playlist"); }
+        if (!inGame && !mPaused && mGain <= 0.0f) { syncStop(); mPaused = true; TraceLog(LOG_INFO, "MUSIC: left the game, music stopped"); }
+    } else {
     if (inGame && mPaused && mStreamOk) { ResumeAudioStream(mStream); mPaused = false; TraceLog(LOG_INFO, "MUSIC: game started, music in"); }
-    if (!inGame && !mPaused && mGain <= 0.0f && mStreamOk) { PauseAudioStream(mStream); mPaused = true; TraceLog(LOG_INFO, "MUSIC: left the game, music paused"); }          // paused: the playlist position is kept
+    if (!inGame && !mPaused && mGain <= 0.0f && mStreamOk) { PauseAudioStream(mStream); mPaused = true; TraceLog(LOG_INFO, "MUSIC: left the game, music paused"); }
+    }          // paused: the playlist position is kept
     float v = 0.6f * volMusic * mGain * mGain;
-    if (v != mVolSet) { SetAudioStreamVolume(mStream, v); mVolSet = v; }
+    if (mStreamOk && v != mVolSet) { SetAudioStreamVolume(mStream, v); mVolSet = v; }
     if (mNextRate && atomic_load(&mRd) == atomic_load(&mWr)) musicStartStream(mNextRate);   // sample rate changed: new stream once the old one has played out
     if (!musicFill(8)) { musicOn = false; return; }
     unsigned u = atomic_load(&mUnderruns); if (u != mLoggedUnder) { mLoggedUnder = u; TraceLog(LOG_WARNING, "MUSIC: audio underrun #%u", u); }
@@ -2394,10 +2411,10 @@ static void runNetTest(void) {
 // ---------------------------------------------------------------- server and test client (ENet, UDP)
 // Channel 0 = reliable (welcome), channel 1 = unreliable (inputs up, snapshots down).
 // The server owns the simulation. A joining player takes over a bot slot; leaving hands it back to the bot AI.
-#define PROTO_VERSION 10
+#define PROTO_VERSION 11
 #define DEFAULT_PORT  27960
 #define SNAP_EVERY    3            // one snapshot per 3 ticks = 20 per second
-enum { MSG_WELCOME = 1, MSG_CMD = 2, MSG_SNAP = 3, MSG_EVENT = 4, MSG_AUTH = 5, MSG_BOTS = 6, MSG_RULES = 7, MSG_NAME = 8, MSG_NAMES = 9, MSG_VOTE = 10, MSG_MUSIC_INFO = 11, MSG_MUSIC_GET = 12, MSG_MUSIC_DATA = 13 };   // music (server -> client, on channel 2): INFO = n, then n x u32 file size. GET (client -> server) = track u8, offset u32. DATA = track u8, offset u32, up to 16 KB of the .flac file. Old clients/servers never send or understand these.
+enum { MSG_WELCOME = 1, MSG_CMD = 2, MSG_SNAP = 3, MSG_EVENT = 4, MSG_AUTH = 5, MSG_BOTS = 6, MSG_RULES = 7, MSG_NAME = 8, MSG_NAMES = 9, MSG_VOTE = 10, MSG_MUSIC_INFO = 11, MSG_MUSIC_GET = 12, MSG_MUSIC_DATA = 13, MSG_MUSIC_NOW = 14 };   // music (server -> client, on channel 2): INFO = n, then n x u32 file size. GET (client -> server) = track u8, offset u32. DATA = track u8, offset u32, up to 16 KB of the .flac file. NOW (server -> client) = current track u8, next track u8, position ms u32, track length ms u32: the server runs one shared playlist clock and every client follows it. Old clients/servers never send or understand these.
 enum { RM_CHUNK = 16384 };
 #define MUSIC_CHANNEL 2   // MSG_VOTE: client -> server, no body: "R" online toggles your vote to restart the match   // MSG_NAME: client -> server, the name it wants. MSG_NAMES: server -> all, NR x (NAME_MAX+1) bytes   // MSG_BOTS: 1 byte, both ways: a client asks for N bots; the server tells everyone the count
 // Why the server dropped you (travels in the ENet disconnect data)
@@ -2474,16 +2491,37 @@ static void rbStoreToCache(const RBuf *b) {
     if (ok) rename(tmp, final); else remove(tmp);
 }
 static double rmAllow = 0.0, rmLastT = 0.0;
+// ---- synced music: the server runs ONE playlist clock (track, position) and every client plays exactly that, so all players hear the same
+// song at the same moment. A client uses its own copy of a track when it has an identical file (matched by size + content hash), else the
+// cache, else downloads it. Without a server clock (old server, --no-music) clients just shuffle their own files as before.
+static double nowS(void) { return (double)enet_time_get() / 1000.0; }
+static bool rmPending = false, syncGotNow = false, syncResync = false, syncCheck = false; static double rmInfoT = 0, syncRetryAt = 0;
+static int syncCur = -1, syncNext = -1, syncPrev = -1, headTrack = -1; static uint32_t syncDurMs = 0; static double syncT0 = 0;
+static char locPath[MAXTRACKS][512]; static int locN = 0; static uint32_t locSz[MAXTRACKS]; static uint64_t locHash[MAXTRACKS]; static bool locHashed[MAXTRACKS];
+static bool rbLoadLocal(void *dst, int track) {                  // an identical file among the player's own .flac files?
+    for (int i = 0; i < locN; i++) {
+        if (!locSz[i]) locSz[i] = (uint32_t)GetFileLength(locPath[i]);
+        if (locSz[i] != rmSize[track] || (locHashed[i] && locHash[i] != rmHash[track])) continue;
+        FILE *f = fopen(locPath[i], "rb"); if (!f) continue;
+        bool ok = fread(dst, 1, rmSize[track], f) == rmSize[track]; fclose(f);
+        if (!ok) continue;
+        locHash[i] = fnv64((const uint8_t *)dst, rmSize[track], 14695981039346656037ull); locHashed[i] = true;
+        if (locHash[i] == rmHash[track]) return true;
+    }
+    return false;
+}
 static void rbFree(RBuf *b) { free(b->data); memset(b, 0, sizeof *b); b->track = -1; }
 static bool rbInit(RBuf *b, int track) {
     rbFree(b);
     if (track < 0 || track >= rmN || rmSize[track] < 1024) return false;
     b->data = (uint8_t *)malloc(rmSize[track]); if (!b->data) return false;
     b->size = rmSize[track]; b->track = track; b->lastProgress = GetTime();
-    if (rbLoadFromCache(b->data, track)) { b->have = b->size; TraceLog(LOG_INFO, "MUSIC: server track %d from the local cache (no download)", track + 1); }
+    if (rmHaveHash && locN > 0 && rbLoadLocal(b->data, track)) { b->have = b->size; TraceLog(LOG_INFO, "MUSIC: server track %d is identical to one of your own files (no download)", track + 1); }
+    else if (rbLoadFromCache(b->data, track)) { b->have = b->size; TraceLog(LOG_INFO, "MUSIC: server track %d from the local cache (no download)", track + 1); }
+    else if (syncOn) TraceLog(LOG_INFO, "MUSIC: server track %d: no identical local copy, downloading it", track + 1);
     return true;
 }
-static size_t rbRead(void *u, void *out, size_t n) { RBuf *b = (RBuf *)u; size_t avail = b->size - b->pos, k = n < avail ? n : avail; memcpy(out, b->data + b->pos, k); b->pos += (uint32_t)k; return k; }
+static size_t rbRead(void *u, void *out, size_t n) { RBuf *b = (RBuf *)u; size_t avail = b->pos < b->have ? b->have - b->pos : 0, k = n < avail ? n : avail; memcpy(out, b->data + b->pos, k); b->pos += (uint32_t)k; return k; }
 static drflac_bool32 rbSeek(void *u, int off, drflac_seek_origin origin) {
     RBuf *b = (RBuf *)u; if (origin == DRFLAC_SEEK_END) return DRFLAC_FALSE;
     long long p = origin == DRFLAC_SEEK_SET ? off : (long long)b->pos + off;
@@ -2503,11 +2541,13 @@ static bool rmOpenCur(void) {                                    // open the dec
     drflac *f = drflac_open(rbRead, rbSeek, rbTell, &rbCur, NULL);
     if (!f || f->channels < 1 || f->channels > 8) { if (f) drflac_close(f); return false; }
     if (mFlac) drflac_close(mFlac);
-    mFlac = f; lastTrack = rbCur.track;
+    mFlac = f; lastTrack = rbCur.track; headTrack = rbCur.track; headPos = 0;
     if (!mStreamOk || mRate != f->sampleRate) mNextRate = f->sampleRate;
     return true;
 }
+static int syncWantedNext(int t) { return t == syncCur ? syncNext : t == syncPrev ? syncCur : -1; }   // which track follows t in the server's playlist (as far as we know)
 static bool musicRemoteNext(void) {
+    if (syncOn) { int w = syncWantedNext(rbCur.track); if (w < 0 || rbNxt.track != w) return false; }
     if (!rbReadyToOpen(&rbNxt)) return false;                    // still downloading: the ring plays out, then silence until it arrives
     drflac *old = mFlac; mFlac = NULL;
     if (old) drflac_close(old);
@@ -2530,10 +2570,88 @@ static void rmPump(RBuf *b) {
         rmRequest(rmPeer, b); rmAllow -= RM_CHUNK; b->reqOff += RM_CHUNK;
     }
 }
+static void syncStop(void) {                                     // drop the decoder and the stream (the downloaded data stays); the next tick re-joins at the server's position
+    if (mFlac) { drflac_close(mFlac); mFlac = NULL; }
+    if (mStreamOk) { SetAudioStreamCallback(mStream, NULL); StopAudioStream(mStream); UnloadAudioStream(mStream); mStreamOk = false; }
+    atomic_store(&mWr, 0); atomic_store(&mRd, 0); mNextRate = 0; headTrack = -1; headPos = 0; mVolSet = -1.0f; syncDebt = 0;
+}
+static double syncServerPos(void) { return nowS() - syncT0; }    // seconds into the server's current track
+static void syncOpenTick(void) {                                 // (re)join the server's playlist: open its current track and seek to where the server is now
+    if (mFlac || !syncGotNow || mPaused || nowS() < syncRetryAt) return;
+    if (mStreamOk) syncStop();
+    if (!rbCur.data || rbCur.track != syncCur) {
+        if (rbNxt.data && rbNxt.track == syncCur) { rbFree(&rbCur); rbCur = rbNxt; memset(&rbNxt, 0, sizeof rbNxt); rbNxt.track = -1; }
+        else if (!rbInit(&rbCur, syncCur)) { syncRetryAt = nowS() + 1.0; return; }
+    }
+    double dur = syncDurMs / 1000.0, pos = syncServerPos() + 0.03;
+    if (dur > 4 && pos > dur - 2.0) return;                      // the server is about to change track: the next message takes over
+    if (rbCur.have < rbCur.size) {                               // still downloading: wait until the part we need to seek into has arrived
+        double need = RM_START_BYTES + 1.15 * fmin(1.0, (pos + 5.0) / fmax(dur, 1.0)) * rbCur.size + RM_SAFE_BYTES;
+        if (rbCur.have < (need < rbCur.size ? need : rbCur.size)) return;
+    }
+    rbCur.pos = 0;
+    if (!rmOpenCur()) { rbFree(&rbCur); syncRetryAt = nowS() + 1.0; return; }
+    long long frame = pos > 0.3 ? (long long)(pos * mFlac->sampleRate) : 0;
+    if (frame > 0 && !drflac_seek_to_pcm_frame(mFlac, (drflac_uint64)frame)) { drflac_close(mFlac); mFlac = NULL; syncRetryAt = nowS() + 1.0; return; }
+    headTrack = rbCur.track; headPos = frame;
+    unsigned r = mNextRate; mNextRate = 0;
+    atomic_store(&mWr, 0); atomic_store(&mRd, 0);
+    musicOn = true; musicFill(40); musicStartStream(r); musicOn = mStreamOk;
+    TraceLog(LOG_INFO, "MUSIC: joined the server's playlist: track %d at %.1f s", syncCur + 1, (double)frame / mFlac->sampleRate);
+}
+static void syncCorrect(void) {                                  // after each server message: is the decode head where the server's clock says it should be?
+    syncCheck = false;
+    if (!syncOn || !syncGotNow || !mFlac || !mStreamOk || mRate == 0 || headTrack < 0) return;
+    if (headTrack != syncCur && headTrack != syncNext && headTrack != syncPrev) { syncResync = true; return; }
+    if (headTrack != syncCur) return;                            // finishing the previous track / already into the next one: the server's clock will catch up
+    double dur = syncDurMs / 1000.0, buffered = (double)(atomic_load(&mWr) - atomic_load(&mRd)) / mRate;
+    double err = syncServerPos() + buffered - (double)headPos / mRate + (double)syncDebt / mRate;
+    if (dur > 10) { if (err > dur / 2) err -= dur; else if (err < -dur / 2) err += dur; }      // (a one-track playlist wraps around)
+    if (getenv("SLOPE_MUSICDBG")) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); fprintf(stderr, "MUSICDBG wall=%.3f track=%d playing=%.3f err_ms=%+.0f\n", ts.tv_sec + ts.tv_nsec / 1e9, syncCur + 1, (double)headPos / mRate - buffered, err * 1000); }
+    if (fabs(err) < 0.08) return;
+    if (fabs(err) > 2.5) { TraceLog(LOG_INFO, "MUSIC: %.1f s out of step with the server: re-joining", err); syncResync = true; return; }
+    if (err > 0) {                                               // behind: skip ahead (the correction reaches your ears when the buffered audio has played)
+        static float skipBuf[MUS_CHUNK * 8]; long long left = (long long)(err * mRate);
+        while (left > 0 && musicRemoteSafe()) { int k = (int)(left < MUS_CHUNK ? left : MUS_CHUNK); int g = (int)drflac_read_pcm_frames_f32(mFlac, (drflac_uint64)k, skipBuf); if (g <= 0) break; left -= g; headPos += g; }
+    } else syncDebt += (long long)(-err * mRate);                // ahead: a moment of silence
+}
+static void startUnsyncedRemote(void) {                          // old servers: the downloaded tracks are shuffled locally (no shared clock)
+    rmPending = false; nTracks = rmN;
+    mRng = (unsigned)time(NULL) * 2654435761u ^ (unsigned)(GetTime() * 1e6) ^ 0x9e3779b9u; if (!mRng) mRng = 1;
+    for (int i = 0; i < 8; i++) mRand();
+    if (!mRing) mRing = (float *)calloc((size_t)MUS_RING * 2, sizeof(float));
+    if (!mRing) { rmN = nTracks = 0; return; }
+    atomic_store(&mWr, 0); atomic_store(&mRd, 0); mNextRate = 0; lastTrack = -1; musicShuffle();
+    mRemote = true; rmAllow = 4.0 * RM_CHUNK; rmLastT = 0;
+}
+static void enterSync(void) {                                    // the server has a shared clock: stop our own shuffle and follow it
+    rmPending = false; locN = 0;
+    if (nTracks > 0 && !mRemote) { for (int i = 0; i < nTracks; i++) { snprintf(locPath[i], sizeof locPath[0], "%.511s", trackPath[i]); locSz[i] = 0; locHashed[i] = false; } locN = nTracks; }
+    musicClose();                                                // our own playlist (if any) is put away; it comes back when you leave the server
+    nTracks = rmN; mPaused = true;
+    mRing = (float *)calloc((size_t)MUS_RING * 2, sizeof(float));
+    if (!mRing) { rmN = nTracks = 0; return; }
+    atomic_store(&mWr, 0); atomic_store(&mRd, 0); mNextRate = 0; lastTrack = -1; mVolSet = -1.0f;
+    mRemote = true; syncOn = true; musicOn = true; rmAllow = 4.0 * RM_CHUNK; rmLastT = 0; syncRetryAt = 0;
+    TraceLog(LOG_INFO, "MUSIC: the server runs a shared playlist (%d tracks, %s)", rmN, locN ? "using your identical local files where you have them" : "downloading what you don't have");
+}
 static void musicRemoteTick(void) {                              // main thread, every frame while connected
+    if (rmPending && nTracks == 0 && nowS() - rmInfoT > 2.0) startUnsyncedRemote();      // an older server without the shared clock
     if (!mRemote || !rmPeer || rmN <= 0) return;
     double now = GetTime(); float dt = rmLastT > 0 ? (float)(now - rmLastT) : 0.0f; rmLastT = now; if (dt > 0.25f) dt = 0.25f;
     rmAllow += dt * 300000.0; if (rmAllow > 4.0 * RM_CHUNK) rmAllow = 4.0 * RM_CHUNK;                      // ~2.4 Mbit/s
+    if (syncOn) {
+        if (syncResync) { syncResync = false; syncStop(); }
+        if (syncCheck) syncCorrect();
+        if (!mPaused) {
+            syncOpenTick();
+            rmPump(&rbCur);
+            int w = mFlac ? syncWantedNext(rbCur.track) : -1;
+            if (w >= 0 && rbCur.data && rbCur.have >= rbCur.size && (!rbNxt.data || rbNxt.track != w)) rbInit(&rbNxt, w);   // prefetch the track the server plays next
+            rmPump(&rbNxt);
+        }
+        return;
+    }
     if (!rbCur.data && !mFlac) { if (!rbInit(&rbCur, rmTakeNext())) return; }
     rmPump(&rbCur);
     if (rbCur.data && rbCur.have >= rbCur.size && !rbNxt.data && mFlac && rbCur.pos > rbCur.size / 3) rbInit(&rbNxt, rmTakeNext());   // prefetch the next track once a third of this one has played (the download takes ~45% of a track's length)
@@ -2546,23 +2664,31 @@ static void musicRemoteTick(void) {                              // main thread,
     }
 }
 static void musicRemoteOnInfo(const uint8_t *d, int len) {
-    if (nTracks > 0 || mRemote || len < 1) return;               // we have music of our own: use that
+    if (mRemote || rmPending || len < 1) return;
+    if (!audioOK || (autoplay && !getenv("SLOPE_MUSIC"))) return;
     int n = d[0]; if (n < 1 || n > MAXTRACKS) return;
     int stride = len == 1 + 12 * n ? 12 : len == 1 + 4 * n ? 4 : 0;                // 12: size + content hash (cacheable); 4: size only (older server)
-    if (!stride) return;
+    if (!stride || (nTracks > 0 && stride != 12)) return;        // (own music + an old server: keep our own shuffle)
     rmHaveHash = stride == 12;
     for (int i = 0; i < n; i++) {
         const uint8_t *q = d + 1 + i * stride;
         uint32_t sz = (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24; if (sz > 160u * 1024 * 1024) sz = 0; rmSize[i] = sz;
         rmHash[i] = 0; if (stride == 12) for (int k = 0; k < 8; k++) rmHash[i] |= (uint64_t)q[4 + k] << (8 * k);
     }
-    rmN = n; nTracks = n; rbFree(&rbCur); rbFree(&rbNxt);
-    mRng = (unsigned)time(NULL) * 2654435761u ^ (unsigned)(GetTime() * 1e6) ^ 0x9e3779b9u; if (!mRng) mRng = 1;
-    for (int i = 0; i < 8; i++) mRand();
-    if (!mRing) mRing = (float *)calloc((size_t)MUS_RING * 2, sizeof(float));
-    if (!mRing) { rmN = nTracks = 0; return; }
-    atomic_store(&mWr, 0); atomic_store(&mRd, 0); mNextRate = 0; lastTrack = -1; musicShuffle();
-    mRemote = true; rmAllow = 4.0 * RM_CHUNK; rmLastT = 0;
+    rmN = n; rbFree(&rbCur); rbFree(&rbNxt); syncGotNow = false; syncPrev = -1; syncCur = syncNext = -1;
+    if (stride == 12) { rmPending = true; rmInfoT = nowS(); return; }          // the server's clock message follows right behind
+    startUnsyncedRemote();
+}
+static void musicRemoteOnNow(const uint8_t *d, int len, ENetPeer *peer) {
+    if (len < 10 || (!rmPending && !syncOn)) return;
+    int cur = d[0], nxt = d[1]; uint32_t pos = (uint32_t)d[2] | (uint32_t)d[3] << 8 | (uint32_t)d[4] << 16 | (uint32_t)d[5] << 24, dur = (uint32_t)d[6] | (uint32_t)d[7] << 8 | (uint32_t)d[8] << 16 | (uint32_t)d[9] << 24;
+    if (cur >= rmN || nxt >= rmN || dur < 1000) return;
+    double rtt = peer ? peer->roundTripTime / 1000.0 : 0.0, t0 = nowS() - (pos / 1000.0 + rtt * 0.5);
+    if (!syncGotNow) syncT0 = t0;
+    else if (cur != syncCur) { syncPrev = syncCur; syncT0 = t0; }
+    else syncT0 = fabs(t0 - syncT0) < 0.25 ? syncT0 * 0.7 + t0 * 0.3 : t0;       // (smoothed: a message that was held up in the queue must not jerk the music)
+    syncCur = cur; syncNext = nxt; syncDurMs = dur; syncGotNow = true; syncCheck = true;
+    if (rmPending) enterSync();
 }
 static void musicRemoteOnData(const uint8_t *d, int len) {
     if (!mRemote || len < 6) return;
@@ -2573,11 +2699,14 @@ static void musicRemoteOnData(const uint8_t *d, int len) {
     if (b->have == b->size) rbStoreToCache(b);                   // finished: keep it for next time
 }
 static void musicRemoteStop(void) {                              // disconnected: forget the server's music (and free its memory)
+    rmPending = false; rmN = 0;
     if (!mRemote) return;
+    bool hadOwn = locN > 0;
+    syncOn = false; syncGotNow = false; syncResync = syncCheck = false; syncCur = syncNext = syncPrev = -1; headTrack = -1;
     musicClose();                                                // (clears mRemote, frees the ring, stops the stream)
-    rbFree(&rbCur); rbFree(&rbNxt); rmN = 0; nTracks = 0; rmPeer = NULL; mFlac = NULL;
+    rbFree(&rbCur); rbFree(&rbNxt); nTracks = 0; rmPeer = NULL; mFlac = NULL; locN = 0;
+    if (hadOwn) { mPaused = true; musicInit(); }                 // back to your own shuffle
 }
-
 static bool noMusicSrv = false;
 static int musicKbps = 12000, musicPeerKbps = 3200;               // server-wide and per-player ceilings for music traffic (--music-kbps N)
 static int srvN = 0; static uint32_t srvSize[MAXTRACKS]; static uint64_t srvHash[MAXTRACKS]; static unsigned long long peerMusicBytes[MAXR];
@@ -2601,13 +2730,45 @@ static void serveMusic(ENetPeer *peer, int slot, const uint8_t *d) {   // a clie
     if (pk) { enet_peer_send(peer, MUSIC_CHANNEL, pk); srvTok -= (double)got; peerTok[slot] -= (double)got; peerMusicBytes[slot] += got; }
 }
 
+static ENetPeer *slotPeer[MAXR];
+// The server's shared playlist clock: one track at a time, in a shuffled order; every player is told (track, next track, position) and follows it.
+static uint32_t srvDurMs[MAXTRACKS]; static int srvCur = -1, srvNxt = -1, srvLastPick = -1; static enet_uint32 srvT0 = 0, srvNowAt = 0; static bool peerMusic[MAXR];
+static uint32_t flacDurMs(const char *path) {                    // from the FLAC STREAMINFO block: total samples / sample rate (0 if it isn't a readable .flac)
+    FILE *f = fopen(path, "rb"); if (!f) return 0;
+    uint8_t h[42]; size_t k = fread(h, 1, sizeof h, f); fclose(f);
+    if (k < 42 || memcmp(h, "fLaC", 4) != 0 || (h[4] & 0x7f) != 0) return 0;
+    const uint8_t *b = h + 8;                                    // STREAMINFO: 20 bits sample rate at byte 10, 36 bits total samples from bit 4 of byte 13
+    uint64_t rate = ((uint64_t)b[10] << 12) | ((uint64_t)b[11] << 4) | (b[12] >> 4);
+    uint64_t total = ((uint64_t)(b[13] & 0x0f) << 32) | ((uint64_t)b[14] << 24) | ((uint64_t)b[15] << 16) | ((uint64_t)b[16] << 8) | b[17];
+    if (rate < 8000 || total == 0) return 0;
+    return (uint32_t)(total * 1000 / rate);
+}
+static int srvPick(void) {                                       // next track of the shuffle; a new round never starts with the track that just played
+    if (orderPos >= nTracks) { lastTrack = srvLastPick; musicShuffle(); }
+    return srvLastPick = trackOrder[orderPos++];
+}
+static void srvSendNow(ENetPeer *p) {
+    uint8_t b[10]; uint32_t pos = enet_time_get() - srvT0, dur = srvDurMs[srvCur];
+    b[0] = (uint8_t)srvCur; b[1] = (uint8_t)srvNxt;
+    for (int k = 0; k < 4; k++) { b[2 + k] = (uint8_t)(pos >> (8 * k)); b[6 + k] = (uint8_t)(dur >> (8 * k)); }
+    sendMsg(p, MSG_MUSIC_NOW, b, 10, true);
+}
+static void srvMusicTick(void) {                                 // advance the clock (gapless: a track starts exactly when the last one ends) and tell everyone on a change, plus every 5 s
+    if (srvN <= 0 || srvCur < 0) return;
+    enet_uint32 now = enet_time_get(); bool changed = false;
+    while (now - srvT0 >= srvDurMs[srvCur]) { srvT0 += srvDurMs[srvCur]; srvCur = srvNxt; srvNxt = srvPick(); changed = true; }
+    if (changed) logLine("music: now playing track %d of %d (%u s)", srvCur + 1, srvN, srvDurMs[srvCur] / 1000);
+    if (changed || now - srvNowAt > 5000) { srvNowAt = now; for (int i = 0; i < NR; i++) if (human[i] && slotPeer[i] && peerMusic[i]) srvSendNow(slotPeer[i]); }
+}
+
 #include "packaging/icon_data.h"                                 // the window icon (PNG data)
 #include "updater.h"                                            // UPDATER: in-game self-update for release builds (see updater.h)
+#include "lan.h"                                                // LAN party: servers started with --lan announce themselves, the Multiplayer screen finds them
+static bool lanMode = false;
 
 // ---- server hardening ----
 static char serverPassword[48] = "";          // empty = open server
 static int maxPerIp = 3;                      // simultaneous connections from one address (a household behind one NAT shares it)
-static ENetPeer *slotPeer[MAXR];
 static enet_uint32 nameAt[MAXR], voteAt[MAXR];
 static uint32_t lastCmdTick[MAXR]; static enet_uint32 lastCmdAt[MAXR], pktWin[MAXR]; static int pktCount[MAXR];
 static enet_uint32 pendingSince[MAXR];
@@ -2655,7 +2816,8 @@ static void admitPeer(ENetPeer *peer) {
         for (int i = 0; i < srvN; i++) { uint8_t *q = mi + 1 + i * 12; for (int k = 0; k < 4; k++) q[k] = (uint8_t)(srvSize[i] >> (8 * k)); for (int k = 0; k < 8; k++) q[4 + k] = (uint8_t)(srvHash[i] >> (8 * k)); }
         peerMusicBytes[slot] = 0;
         sendMsg(peer, MSG_MUSIC_INFO, mi, 1 + 12 * srvN, true); peerTok[slot] = 4.0 * RM_CHUNK; peerTokT[slot] = enet_time_get();
-    }
+        peerMusic[slot] = true; srvSendNow(peer);                          // and where the shared playlist is right now
+    } else peerMusic[slot] = false;
     { uint8_t rl = (uint8_t)((wOff ? 1 : 0) | (xmasOn ? 2 : 0)); sendMsg(peer, MSG_RULES, &rl, 1, true); }      // game rules the client must predict with (bit 0: W off), and the look (bit 1: Christmas decorations; older clients ignore it)
     freeName(slot); nameAt[slot] = 0; broadcastNames();
     logLine("%s joined as %s (slot %d)", peerIp(peer), R[slot].name, slot);
@@ -2687,7 +2849,20 @@ static int runServer(int port, int slots, float maxSecs) {
             if (hf) { size_t k; while ((k = fread(hb, 1, sizeof hb, hf)) > 0) h = fnv64(hb, k, h); fclose(hf); }
             srvHash[srvN++] = h; }
         srvTok = 8.0 * RM_CHUNK; srvTokT = enet_time_get();
+        if (srvN > 0) {                                          // the shared playlist clock starts on a random track
+            nTracks = srvN; for (int i = 0; i < srvN; i++) { srvDurMs[i] = flacDurMs(trackPath[i]); if (srvDurMs[i] < 1000) { srvDurMs[i] = 240000; logLine("music: could not read the length of %s, assuming 4 min", GetFileName(trackPath[i])); } }
+            mRng = (unsigned)time(NULL) * 2654435761u ^ 0x9e3779b9u; if (!mRng) mRng = 1; for (int i = 0; i < 8; i++) mRand();
+            orderPos = nTracks; srvLastPick = -1; srvCur = srvPick(); srvNxt = srvPick(); srvT0 = srvNowAt = enet_time_get();
+        }
         if (srvN) logLine("music: offering %d tracks (%llu MB) to players without their own; traffic capped at %d kbit/s total, %d per player", srvN, total >> 20, musicKbps, musicPeerKbps);
+    }
+    if (lanMode) {
+        if (lanServerOpen()) {
+            char ips[6][24]; int n = lanLocalIPs(ips, 6);
+            logLine("LAN game: players open Slope Shooter -> Multiplayer; it finds this server by itself (or they type the address below)");
+            for (int i = 0; i < n; i++) logLine("  this computer: %s%s", ips[i], port == DEFAULT_PORT ? "" : TextFormat(":%d", port));
+            if (n == 0) logLine("  (no network address found: are you connected to the LAN?)");
+        } else logLine("LAN discovery is unavailable (UDP port %d is in use): players must type this computer's address", LAN_PORT);
     }
     if (wOff) logLine("rule: W does nothing (--no-w)");
     if (xmasOn) logLine("option: Christmas decorations on for everyone (--xmas)");
@@ -2765,6 +2940,8 @@ static int runServer(int port, int slots, float maxSecs) {
             }
         }
         enet_uint32 now = enet_time_get();
+        srvMusicTick();
+        if (lanMode) { int nh = 0; for (int i = 0; i < NR; i++) if (human[i]) nh++; static char hn[64]; if (!hn[0]) { gethostname(hn, sizeof hn - 1); hn[16] = 0; if (!hn[0]) snprintf(hn, sizeof hn, "Slope Shooter"); } lanServe(port, nh, NR, serverPassword[0] != 0, hn); }
         if (now - housekeepAt > 250) {
             housekeepAt = now;
             for (size_t k = 0; k < host->peerCount; k++) {
@@ -3440,6 +3617,7 @@ static int runTestClient(const char *hostName, int port, float secs) {
                         printf("test client: music download complete: %u bytes in %.1f s (%.1f Mbit/s), identical to the local file: %s\n", msize, ((double)enet_time_get() / 1000.0) - mt0, msize * 8.0 / 1e6 / (((double)enet_time_get() / 1000.0) - mt0 + 1e-9), same ? "YES" : "NO");
                     }
                 }
+                else if (len == 11 && d[0] == MSG_MUSIC_NOW) { static int nn = 0; if (nn++ < 3) printf("test client: music clock: track %d, next %d, %u ms into a %u ms track\n", d[1] + 1, d[2] + 1, (unsigned)(d[3] | d[4] << 8 | d[5] << 16 | (uint32_t)d[6] << 24), (unsigned)(d[7] | d[8] << 8 | d[9] << 16 | (uint32_t)d[10] << 24)); }
                 else if (len == 2 && d[0] == MSG_RULES) printf("server rules: w-off=%d christmas=%d\n", d[1] & 1, (d[1] >> 1) & 1);
                 else if (len > 1 && d[0] == MSG_SNAP) {
                     Buf b = {(uint8_t *)d + 1, 0, len - 1, false};
@@ -3574,10 +3752,12 @@ static const int resOpts[][2] = {{960, 540}, {1280, 720}, {1366, 768}, {1600, 90
 static int wantW = 1280, wantH = 720;
 static bool setIsSlider(int id) { return id <= S_SENS || id == S_FOV; }
 static int tabCount(int t) { int n = 0; while (n < 7 && tabItems[t][n] >= 0) n++; return n; }
-static float sliderGet(int id) { return id <= S_MUSIC ? *volPtr(id) : id == S_SENS ? (sensMul - 0.1f) / 2.9f : (fovBase - 70.0f) / 50.0f; }
+// Ambient and Player-sound volumes go up to 200%: 100% (the old maximum, and still the default) sits in the middle of the slider
+static float volMax(int id) { return id == S_AMBIENT || id == S_PLAYER ? 2.0f : 1.0f; }
+static float sliderGet(int id) { return id <= S_MUSIC ? *volPtr(id) / volMax(id) : id == S_SENS ? (sensMul - 0.1f) / 2.9f : (fovBase - 70.0f) / 50.0f; }
 static void sliderSet(int id, float v) {
     v = Clamp(v, 0, 1);
-    if (id <= S_MUSIC) *volPtr(id) = v;
+    if (id <= S_MUSIC) { *volPtr(id) = v * volMax(id); if (fabsf(*volPtr(id) - 1.0f) < 0.025f) *volPtr(id) = 1.0f; }      // (a small snap to 100% so the default is easy to find)
     else if (id == S_SENS) sensMul = Clamp(roundf((0.1f + 2.9f * v) * 20.0f) / 20.0f, 0.1f, 3.0f);
     else fovBase = Clamp(roundf(70.0f + 50.0f * v), 70.0f, 120.0f);
 }
@@ -3674,7 +3854,7 @@ static void loadSettings(void) {
     if (got >= 7) fpsIdx = (int)Clamp((float)fi, 0, NFPS - 1);
     if (got >= 8) vsyncOn = vs != 0;
     if (got >= 10) { wantW = (int)Clamp((float)rw, 640, 7680); wantH = (int)Clamp((float)rh, 360, 4320); }
-    if (got >= 3) { volMaster = Clamp(a, 0, 1); volAmbient = Clamp(b, 0, 1); volPlayer = Clamp(c, 0, 1); }
+    if (got >= 3) { volMaster = Clamp(a, 0, 1); volAmbient = Clamp(b, 0, 2); volPlayer = Clamp(c, 0, 2); }
     if (got >= 4) snprintf(addrBuf, sizeof addrBuf, "%s", ad);
     if (got >= 5 && strcmp(nm, "-")) cleanName(myName, nm, 39);
     fclose(f);
@@ -4050,7 +4230,8 @@ static void netPoll(void) {
                 for (int s2 = 0; s2 < cnt; s2++) cleanName(nameTab[s2], (const char *)d + 1 + s2 * (NAME_MAX + 1), NAME_MAX);
                 applyNames();
             }
-            else if (netState == 2 && len >= 2 && d[0] == MSG_MUSIC_INFO) { musicRemoteOnInfo(d + 1, len - 1); if (mRemote) rmPeer = ev.peer; }
+            else if (netState == 2 && len >= 2 && d[0] == MSG_MUSIC_INFO) { musicRemoteOnInfo(d + 1, len - 1); if (mRemote || rmPending) rmPeer = ev.peer; }
+            else if (netState == 2 && len >= 11 && d[0] == MSG_MUSIC_NOW) musicRemoteOnNow(d + 1, len - 1, ev.peer);
             else if (netState == 2 && len > 6 && d[0] == MSG_MUSIC_DATA) musicRemoteOnData(d + 1, len - 1);
             else if (netState == 2 && len == 2 && d[0] == MSG_RULES) { wOff = d[1] & 1; xmasOn = (d[1] & 2) != 0; }
             else if (netState == 2 && len == 2 && d[0] == MSG_BOTS) srvBots = (int)Clamp((float)d[1], 0, (float)(NR - 1));
@@ -4077,6 +4258,18 @@ static Rectangle botFree(int sw, int sh) { return (Rectangle){sw / 2 - 130.0f, m
 static Rectangle botStart(int sw, int sh) { return (Rectangle){sw / 2 - 150.0f, menuTop(sh, 3) + 262.0f, 300, 52}; }
 static Rectangle botBack(int sw, int sh) { return (Rectangle){sw / 2 - 150.0f, menuTop(sh, 3) + 328.0f, 300, 52}; }
 static bool botDrag = false;
+static bool lanWas4 = false, lanFilled = false; static int lanSel = 0; static char lanAt[64] = "";
+static Rectangle lanBtn(int sw, int sh) { return (Rectangle){sw / 2 + 170.0f - 190.0f, menuTop(sh, 3) + 132.0f, 190, 24}; }
+static void lanStart(void) {
+    static bool inited = false; if (!inited) { enet_initialize(); inited = true; }
+    lanFilled = false; lanSel = 0; snprintf(lanAt, sizeof lanAt, "%s", addrBuf); lanScan(GetTime(), PROTO_VERSION);
+}
+static void lanFill(int i) {                                     // put the chosen LAN game into the address field
+    if (i < 0 || i >= lanN) return;
+    snprintf(addrBuf, sizeof addrBuf, "%s", lanGames[i].port == DEFAULT_PORT ? lanGames[i].ip : TextFormat("%s:%d", lanGames[i].ip, lanGames[i].port));
+    snprintf(netStatus, sizeof netStatus, "%s%s: %d of %d players%s", lanGames[i].name[0] ? lanGames[i].name : lanGames[i].ip, lanGames[i].proto != PROTO_VERSION ? " (other version: Join will offer an update)" : "", lanGames[i].humans, lanGames[i].slots, lanGames[i].pw ? ", password needed" : "");
+    netStatusBad = false; snprintf(lanAt, sizeof lanAt, "%s", addrBuf);
+}
 static Rectangle mpField(int sw, int sh) { return (Rectangle){sw / 2 - 170.0f, menuTop(sh, 3) + 160.0f, 340, 46}; }
 static Rectangle mpPass(int sw, int sh) { return (Rectangle){sw / 2 - 170.0f, menuTop(sh, 3) + 236.0f, 340, 38}; }
 static Rectangle mpName(int sw, int sh) { return (Rectangle){sw / 2 - 170.0f, menuTop(sh, 3) + 300.0f, 340, 34}; }
@@ -4110,6 +4303,7 @@ static void goToTitle(void) {
 }
 
 static void menuUpdate(int sw, int sh) {
+    if (menu != 4) lanWas4 = false;
     if (!menu) return;
     Vector2 m = GetMousePosition();
     bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
@@ -4144,6 +4338,13 @@ static void menuUpdate(int sw, int sh) {
         if ((click && CheckCollisionPointRec(m, botStart(sw, sh))) || IsKeyPressed(KEY_S) || IsKeyPressed(KEY_ENTER)) { newMatch(); menuClose(); fromTitle = false; }
         if ((click && CheckCollisionPointRec(m, botBack(sw, sh))) || IsKeyPressed(KEY_B)) menu = 3;
     } else if (menu == 4) {                                   // multiplayer: type an address, press Enter / Join
+        if (!lanWas4) { lanWas4 = true; if (netState == 0) lanStart(); }
+        lanPoll(GetTime(), PROTO_VERSION);
+        if (netState == 0 && !lanFilled && lanN > 0 && !strcmp(addrBuf, lanAt)) { lanFilled = true; lanSel = 0; lanFill(0); }      // found one and you haven't typed anything: ready to Join
+        if (netState == 0 && ((click && CheckCollisionPointRec(m, lanBtn(sw, sh))) || IsKeyPressed(KEY_F5))) {
+            if (lanN > 1 && !lanScanning(GetTime())) { lanSel = (lanSel + 1) % lanN; lanFill(lanSel); }       // several found: each press shows the next one
+            else lanStart();                                                                               // none yet: look again
+        }
         int fld = nameFocus ? 2 : pwFocus ? 1 : 0;                         // the field being typed in (Tab, Ctrl+N / Ctrl+P, Up / Down or a click switches)
         char *tb = fld == 2 ? myName : fld == 1 ? pwBuf : addrBuf; int tmax = fld == 2 ? NAME_MAX : fld == 1 ? 40 : 60;
         int move = IsKeyPressed(KEY_TAB) ? 1 : 0;
@@ -4348,6 +4549,11 @@ static void menuDraw(int sw, int sh) {   // (drawLabelULAt is defined just above
         } else {
             DrawText("MULTIPLAYER", cx - MeasureText("MULTIPLAYER", 26) / 2, top + 96, 26, WHITE);
             DrawText("Server address", cx - 170, top + 138, 16, (Color){170, 190, 220, 255});
+            {   Rectangle lb = lanBtn(sw, sh); bool hot = netState == 0 && CheckCollisionPointRec(m, lb);
+                bool scanning = lanScanning(GetTime());
+                const char *lt = lanN == 0 ? (scanning ? "Looking for LAN games..." : "Find LAN games (F5)") : TextFormat("LAN: %s %d/%d%s", lanGames[lanSel % lanN].name[0] ? lanGames[lanSel % lanN].name : lanGames[lanSel % lanN].ip, lanGames[lanSel % lanN].humans, lanGames[lanSel % lanN].slots, lanN > 1 ? "  next >>" : "");
+                DrawRectangleRec(lb, hot ? btnHot : btn); DrawRectangleLinesEx(lb, 1, hot ? accent : (Color){80, 100, 140, 255});
+                DrawText(lt, (int)(lb.x + lb.width / 2) - MeasureText(lt, 14) / 2, (int)lb.y + 5, 14, lanN ? accent : WHITE); }
             Rectangle fld = mpField(sw, sh);
             DrawRectangleRec(fld, (Color){10, 16, 28, 255});
             DrawRectangleLinesEx(fld, 2, (pwFocus || nameFocus) ? (Color){80, 100, 140, 255} : accent);
@@ -4375,7 +4581,7 @@ static void menuDraw(int sw, int sh) {   // (drawLabelULAt is defined just above
                 const char *lb = i ? "Back" : (netState == 1 ? "Connecting..." : "Join");
                 DrawText(lb, cx - MeasureText(lb, 28) / 2, (int)bt.y + 11, 28, WHITE);
             }
-            const char *hint = "Enter = join   Tab = next field   Esc = back";
+            const char *hint = "Enter = join   Tab = next field   F5 = find LAN games   Esc = back";
             DrawText(hint, cx - MeasureText(hint, 14) / 2, top + 482, 14, (Color){170, 190, 220, 255});
         }
     } else if (menu == 1) {
@@ -4430,6 +4636,7 @@ static void menuDraw(int sw, int sh) {   // (drawLabelULAt is defined just above
                 float v = sliderGet(id);
                 DrawRectangleRec(t, (Color){10, 16, 28, 255});
                 DrawRectangle((int)t.x, (int)t.y, (int)(t.width * v), (int)t.height, accent);
+                if (volMax(id) > 1.0f) DrawRectangle((int)(t.x + t.width / volMax(id)) - 1, (int)t.y - 3, 2, (int)t.height + 6, (Color){170, 190, 220, 255});   // the 100% mark
                 DrawCircle((int)(t.x + t.width * v), (int)(t.y + t.height / 2), 9, WHITE);
                 const char *vt = setValueText(id);
                 DrawText(vt, (int)(row.x + row.width - 14 - MeasureText(vt, 20)), (int)row.y + 9, 20, WHITE);
@@ -4457,6 +4664,16 @@ static void menuDraw(int sw, int sh) {   // (drawLabelULAt is defined just above
 
 int main(int argc, char **argv) {
     int autoFrames = 0;
+#ifdef _WIN32
+    {   // this exe is a windowed program, so a server started from a script or a double-click has no console: give it one (or use the one it was started from)
+        bool isServer = false; for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--server")) isServer = true;
+        intptr_t h1 = _get_osfhandle(1);
+        if (isServer && (h1 == -1 || h1 == -2)) {          // (not redirected to a file or pipe)
+            if (!AttachConsole((unsigned long)-1)) AllocConsole();     // -1 = ATTACH_PARENT_PROCESS
+            freopen("CONOUT$", "w", stdout); freopen("CONOUT$", "w", stderr);
+        }
+    }
+#endif
 #ifndef _WIN32
     {   // installed system-wide (e.g. by pacman: /usr/bin/slope-shooter)? Then settings, the music cache and your own .flac files live in your own folder:
         // $XDG_DATA_HOME/slope-shooter (default ~/.local/share/slope-shooter), which also becomes the working directory.
@@ -4483,6 +4700,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(argv[i], "--run-seconds") && i + 1 < argc) secs = (float)atof(argv[++i]);
             else if (!strcmp(argv[i], "--test-client") && i + 1 < argc) { client = true; chost = argv[++i]; }
             else if (!strcmp(argv[i], "--fuzz-client") && i + 1 < argc) { fuzz = true; chost = argv[++i]; }
+            else if (!strcmp(argv[i], "--lan")) lanMode = true;                 // LAN party server: findable from the Multiplayer screen, room for 12, plenty of music bandwidth
             else if (!strcmp(argv[i], "--no-bots")) noBots = true;
             else if (!strcmp(argv[i], "--no-music")) noMusicSrv = true;
             else if (!strcmp(argv[i], "--music-kbps") && i + 1 < argc) musicKbps = (int)Clamp((float)atoi(argv[++i]), 200, 100000);
@@ -4500,6 +4718,7 @@ int main(int argc, char **argv) {
         }
         #endif
         if (server && !serverPassword[0] && getenv("SLOPE_PASSWORD")) snprintf(serverPassword, sizeof serverPassword, "%s", getenv("SLOPE_PASSWORD"));   // (keeps it out of `ps`)
+        if (server && lanMode) { if (slots == 8) slots = 12; if (maxPerIp == 3) maxPerIp = 16; if (musicKbps == 12000) musicKbps = 40000; musicPeerKbps = 8000; }
         if (server) return runServer(port, slots, secs);
         if (fuzz) return runFuzzClient(chost, port, secs > 0 ? secs : 20);
         if (client) return runTestClient(chost, port, secs > 0 ? secs : 10);
@@ -4695,6 +4914,9 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 1000 && netState == 1; k++) { netPoll(); WaitTime(0.005); }
         printf("join %s: %s\n", addrBuf, netMode ? TextFormat("connected as slot %d", netSlot) : netStatus);
         if (!netMode) return 3;
+    }
+    for (int i = 1; i + 1 < argc && !autoplay; i++) if (!strcmp(argv[i], "--join")) {     // --join ADDRESS[:port]: straight into a server (the LAN host's "play" script uses this)
+        snprintf(addrBuf, sizeof addrBuf, "%s", argv[i + 1]); menu = 4; lanWas4 = true; lanFilled = true; fromTitle = true; netConnect();
     }
     Camera3D cam = {0};
     cam.up = V3(0, 1, 0);

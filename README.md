@@ -14,10 +14,22 @@ Arch / CachyOS: `sudo pacman -S raylib enet base-devel`, then
 
 Controls: mouse steer/aim, W tuck, S brake, Ctrl crouch, Space jump, A/D + mouse air-strafe, LMB railgun, RMB zoom, F5 third person.
 
-**Arch / CachyOS package (menu entry + icon):** `./packaging/arch/build-local.sh` builds a real pacman package from your working copy into `dist/`
-(`sudo pacman -U dist/slope-shooter-*.pkg.tar.zst`). It installs `/usr/bin/slope-shooter`, an application-menu entry and the icon. When installed that
-way your settings, music cache and your own `.flac` files live in `~/.local/share/slope-shooter`. `packaging/arch/PKGBUILD` is the AUR-style recipe
-(builds a tagged GitHub release; see its header). The Linux download also has `./install-desktop.sh` for a menu entry without root.
+### Install on Arch / CachyOS (menu entry + icon)
+
+    sudo pacman -S --needed git base-devel
+    git clone https://github.com/aldbrts/slope-shooter.git
+    cd slope-shooter/packaging/arch
+    makepkg -si
+
+`makepkg` downloads the latest tagged release, builds it, and `-si` installs it with pacman (it asks for your password and pulls in `raylib` and `enet`
+automatically). Afterwards "Slope Shooter" is in your application launcher and `slope-shooter` works in a terminal. Update later by pulling the repo and
+running `makepkg -si` again; remove with `sudo pacman -R slope-shooter`.
+
+Installed this way, your settings, music cache and your own `.flac` files live in `~/.local/share/slope-shooter`. The package never updates itself
+in-game; pacman does that.
+
+Developers: `./packaging/arch/build-local.sh` builds the same package from your working copy (no release needed) into `dist/`; install it with
+`sudo pacman -U dist/slope-shooter-0.0.0.local-1-x86_64.pkg.tar.zst`. Without root there is also `./install-desktop.sh` inside the Linux download.
 
 ## Windows
 
@@ -38,10 +50,14 @@ A native Windows build (for example MSYS2/MinGW with raylib and ENet installed, 
 Put `.flac` files next to the game (or in a `music/` folder) and they play as a shuffled playlist (random first track) while you are in a game,
 not on the menus. Volume: Settings → Audio → Music. No music is included in the repo or the downloads.
 
-**Only the server needs the files.** A dedicated server that has `.flac` files (next to the server binary or in its `music/` folder) offers them to
-every player who has none of their own; each client downloads the current and next track into memory over the game connection
-and plays them with the same shuffle. Finished downloads are kept in a `music-cache/` folder next to your settings (max 1.5 GB, safe to delete), so each track is downloaded only once, ever. Players with their own files use those instead. Cost: about 1.1 Mbit/s of upload from the server per
-player while they play. `--music-kbps N` caps the server's total music traffic (default 12000) and `--no-music` switches the feature off.
+**Only the server needs the files, and everyone hears the same thing.** A dedicated server that has `.flac` files (next to the server binary or in its
+`music/` folder) runs one shared shuffled playlist: it tells every player which track is playing and how far in, and each client follows that clock
+(players are normally within ~10 ms of each other; a client that falls behind skips ahead, or re-joins if it is far off). A player who joins mid-song
+hears it from the right spot. Players who have the same `.flac` files themselves (matched by content, not by name) use their own copies, otherwise
+the track is downloaded into memory over the game connection and kept in a `music-cache/` folder next to your settings (max 1.5 GB, safe to delete),
+so each track is downloaded only once, ever. Cost: about 1.1 Mbit/s of upload from the server per downloading player. `--music-kbps N` caps the
+server's total music traffic (default 12000) and `--no-music` switches the feature off (then everyone shuffles their own files again).
+`./scripts/check-music.sh` compares your local `.flac` files with the server's by SHA-256 (`--fix` uploads missing or different ones).
 
 ## Updating
 
@@ -50,6 +66,17 @@ update. On Yes it downloads the latest release over HTTPS (using `curl`, which W
 SHA-256 list published with the release, and after you press Restart swaps in the new files (your settings and music cache are kept) and
 reopens. Builds from source (`make`) say `dev` and never touch themselves. Release maintainers: the tag you push (e.g. `v0.2`) becomes the
 version, and the workflow publishes `VERSION` and `SHA256SUMS` next to the zips; deploy the matching server first.
+
+## LAN party
+
+Whoever hosts (any PC on the network, the host can play too):
+
+- **Windows:** double-click `LAN-Host.bat` (server window + the game joins it) or `LAN-Server.bat` (server only). If Windows asks about the firewall, click **Allow access** (private networks).
+- **Linux / CachyOS:** `./lan-server.sh --play` (or `slope-shooter-lan --play` if you installed the pacman package; both also have a "Host LAN game" menu entry). Without `--play` it's server only. Behind a firewall, allow UDP 27960 and 27959.
+
+Everyone else: open the game → **Multiplayer**. It looks for LAN games by itself and fills in the address; press **Join** (several servers: press the LAN button / F5 to step through them).
+The server window also prints the host's address if someone would rather type it. `--lan` makes it a 12-player server with generous music bandwidth;
+if the host has `.flac` files in the game folder (`music/` works too) everybody hears the same synced playlist, downloaded over the LAN. LAN discovery only exists on `--lan` servers.
 
 ## Multiplayer
 

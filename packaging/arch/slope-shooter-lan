@@ -1,0 +1,7 @@
+#!/bin/sh
+# Host a LAN party game: slope-shooter-lan          (server only; Ctrl+C stops it)
+#                        slope-shooter-lan --play   (server, and the game opens and joins it)
+echo "Starting the LAN server (UDP port 27960; if you run a firewall, allow 27960 and 27959). Ctrl+C stops it."
+echo "Your own music goes in ~/.local/share/slope-shooter (the server offers .flac files there to players who have none)."
+if [ "$1" = "--play" ]; then ( sleep 2; exec slope-shooter --join 127.0.0.1 ) & fi
+exec slope-shooter --server --lan

@@ -1,9 +1,9 @@
 # Maintainer: Your Name <you@example.com>
-# Builds Slope Shooter from a tagged GitHub release. For the AUR: set pkgver to the tag without the "v" (tag v0.2 -> pkgver=0.2),
+# Builds Slope Shooter from a tagged GitHub release. For the AUR: set pkgver to the tag without the "v" (tag v0.3 -> pkgver=0.3),
 # replace 'SKIP' with the real checksum (`updpkgsums`), fill in the maintainer line, then `makepkg --printsrcinfo > .SRCINFO`.
 # To try the package from your working copy instead (no release needed): ./packaging/arch/build-local.sh
 pkgname=slope-shooter
-pkgver=0.2
+pkgver=0.3
 pkgrel=1
 pkgdesc='3D snowboarding instagib arena shooter with online multiplayer (C, raylib)'
 arch=('x86_64')
@@ -25,6 +25,8 @@ package() {
     cd "$pkgname-$pkgver"
     install -Dm755 slope-shooter "$pkgdir/usr/bin/slope-shooter"
     install -Dm644 packaging/arch/slope-shooter.desktop "$pkgdir/usr/share/applications/slope-shooter.desktop"
+    install -Dm644 packaging/arch/slope-shooter-lan.desktop "$pkgdir/usr/share/applications/slope-shooter-lan.desktop"
+    install -Dm755 packaging/arch/slope-shooter-lan "$pkgdir/usr/bin/slope-shooter-lan"
     for s in 16 24 32 48 64 96 128 256 512; do
         install -Dm644 "packaging/icons/slope-shooter-$s.png" "$pkgdir/usr/share/icons/hicolor/${s}x${s}/apps/slope-shooter.png"
     done

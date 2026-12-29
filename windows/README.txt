@@ -23,3 +23,8 @@ You need a PC with OpenGL 3.3 graphics (almost anything from the last 10 years) 
 
 If it won't connect: check the password, make sure your firewall isn't blocking the game (allow it when
 Windows asks), and tell the host what the screen says.
+
+HOSTING A LAN PARTY
+ Double-click LAN-Host.bat: it starts a server (in its own window, close it to stop) and opens the game already joined.
+ LAN-Server.bat starts only the server. If Windows asks about the firewall, click "Allow access".
+ Everyone else: Multiplayer -> the game finds the server by itself -> Join.
